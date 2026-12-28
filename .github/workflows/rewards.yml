@@ -1,0 +1,105 @@
+name: Microsoft Rewards Daily
+
+on:
+  workflow_dispatch:
+    inputs:
+      quick:
+        description: "快速验证：只做每日集与自动领奖，不搜索"
+        type: boolean
+        default: false
+  schedule:
+    # 北京时间每天 07:40 运行（UTC 23:40 前一天）
+    - cron: "40 23 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ms-rewards-daily
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Check account secrets
+        id: config
+        env:
+          ACCOUNT_1_EMAIL: ${{ secrets.ACCOUNT_1_EMAIL }}
+          ACCOUNT_1_PASSWORD: ${{ secrets.ACCOUNT_1_PASSWORD }}
+        run: |
+          if [ -z "$ACCOUNT_1_EMAIL" ] || [ -z "$ACCOUNT_1_PASSWORD" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=未配置账号Secrets::请在自己的仓库 Settings → Secrets and variables → Actions 中添加 ACCOUNT_1_EMAIL 和 ACCOUNT_1_PASSWORD（可选 ACCOUNT_1_TOTP_SECRET、PUSHPLUS_TOKEN），然后重新运行。"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node.js 24
+        if: steps.config.outputs.configured == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Restore browser session cache
+        if: steps.config.outputs.configured == 'true'
+        id: session-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: sessions
+          key: rewards-sessions-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            rewards-sessions-
+
+      - name: Install dependencies
+        if: steps.config.outputs.configured == 'true'
+        run: npm ci
+
+      - name: Install Chromium (patchright)
+        if: steps.config.outputs.configured == 'true'
+        run: npx patchright install --with-deps chromium
+
+      - name: Build
+        if: steps.config.outputs.configured == 'true'
+        run: npm run build
+
+      - name: Prepare config
+        if: steps.config.outputs.configured == 'true'
+        env:
+          PUSHPLUS_TOKEN_SECRET: ${{ secrets.PUSHPLUS_TOKEN }}
+        run: |
+          cp config.ci.json config.json
+          args=""
+          if [ "${{ inputs.quick }}" = "true" ]; then args="--quick"; fi
+          python3 scripts/ci/tune-config.py --config config.json $args
+          if [ -n "$PUSHPLUS_TOKEN_SECRET" ]; then
+            export CONFIG_PUSHPLUS_ENABLED="true"
+            export CONFIG_PUSHPLUS_TOKEN="$PUSHPLUS_TOKEN_SECRET"
+            export CONFIG_PUSHPLUS_TITLE="Microsoft Rewards 每日签到"
+          fi
+          node dist/util/ConfigEnvOverrides.js apply --config ./config.json
+
+      - name: Run Microsoft Rewards
+        if: steps.config.outputs.configured == 'true'
+        env:
+          TZ: Asia/Shanghai
+          ACCOUNT_1_EMAIL: ${{ secrets.ACCOUNT_1_EMAIL }}
+          ACCOUNT_1_PASSWORD: ${{ secrets.ACCOUNT_1_PASSWORD }}
+          ACCOUNT_1_TOTP_SECRET: ${{ secrets.ACCOUNT_1_TOTP_SECRET }}
+          ACCOUNT_1_LANG_CODE: zh-CN
+          ACCOUNT_1_GEO_LOCALE: CN
+          ACCOUNT_1_SAVE_FINGERPRINT_MOBILE: "true"
+          ACCOUNT_1_SAVE_FINGERPRINT_DESKTOP: "true"
+        run: npm start
+
+      - name: Save browser session cache
+        if: always() && steps.config.outputs.configured == 'true' && hashFiles('sessions/sessions.db') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: sessions
+          key: rewards-sessions-${{ github.run_id }}-${{ github.run_attempt }}
